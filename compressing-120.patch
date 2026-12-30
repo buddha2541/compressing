@@ -1,0 +1,364 @@
+diff --git a/lib/gzip/index.js b/lib/gzip/index.js
+index 0194e41..f604e3c 100644
+--- a/lib/gzip/index.js
++++ b/lib/gzip/index.js
+@@ -1,11 +1,201 @@
+ 'use strict';
+ 
++const fs = require('fs');
++const path = require('path');
++const { PassThrough } = require('stream');
+ const utils = require('../utils');
+ const GzipFileStream = require('./file_stream');
+ const GzipUncompressStream = require('./uncompress_stream');
+ 
++const GZIP_ID1 = 0x1f;
++const GZIP_ID2 = 0x8b;
++const GZIP_FEXTRA = 0x04;
++const GZIP_FNAME = 0x08;
++const MAX_HEADER_SIZE = 64 * 1024;
++
++/**
++ * Parse RFC 1952 FNAME metadata from the beginning of a gzip stream.
++ * @param {Buffer} buffer - Buffered bytes from the start of the gzip stream
++ * @param {boolean} [eof] - Whether no more bytes will arrive
++ * @return {{ done: boolean, name: string | null }} Parse result
++ */
++function parseGzipFilename(buffer, eof = false) {
++  if (buffer.length < 10) {
++    return { done: eof, name: null };
++  }
++  if (buffer[0] !== GZIP_ID1 || buffer[1] !== GZIP_ID2) {
++    return { done: true, name: null };
++  }
++
++  const flg = buffer[3];
++  if ((flg & GZIP_FNAME) === 0) {
++    return { done: true, name: null };
++  }
++
++  let offset = 10;
++  if ((flg & GZIP_FEXTRA) !== 0) {
++    if (buffer.length < offset + 2) {
++      return { done: eof, name: null };
++    }
++    const xlen = buffer.readUInt16LE(offset);
++    offset += 2 + xlen;
++    if (buffer.length <= offset) {
++      return { done: eof || offset >= MAX_HEADER_SIZE, name: null };
++    }
++  }
++
++  const nameEnd = buffer.indexOf(0, offset);
++  if (nameEnd === -1) {
++    return { done: eof || buffer.length >= MAX_HEADER_SIZE, name: null };
++  }
++
++  const rawName = buffer.subarray(offset, nameEnd).toString('latin1');
++  return { done: true, name: rawName || null };
++}
++
++function sanitizeGzipFilename(rawName) {
++  if (!rawName) return null;
++  const cleaned = path.basename(rawName.replace(/\\/g, '/'));
++  if (!cleaned || cleaned === '.' || cleaned === '..') return null;
++  return cleaned;
++}
++
++function readGzipHeaderFromStream(sourceStream) {
++  return new Promise((resolve, reject) => {
++    const chunks = [];
++    let totalLength = 0;
++    let settled = false;
++
++    function cleanup() {
++      sourceStream.removeListener('data', onData);
++      sourceStream.removeListener('end', onEnd);
++      sourceStream.removeListener('error', onError);
++    }
++
++    function finish(name) {
++      if (settled) return;
++      settled = true;
++      sourceStream.pause();
++      cleanup();
++
++      const replay = new PassThrough();
++      for (const chunk of chunks) {
++        replay.write(chunk);
++      }
++      if (sourceStream.readableEnded || sourceStream.destroyed) {
++        replay.end();
++      } else {
++        sourceStream.on('error', err => replay.destroy(err));
++        sourceStream.pipe(replay);
++      }
++      resolve({ name, stream: replay });
++    }
++
++    function onData(chunk) {
++      chunks.push(chunk);
++      totalLength += chunk.length;
++      const combined = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, totalLength);
++      const result = parseGzipFilename(combined, totalLength >= MAX_HEADER_SIZE);
++      if (result.done) {
++        finish(result.name);
++      }
++    }
++
++    function onEnd() {
++      const combined = Buffer.concat(chunks, totalLength);
++      const result = parseGzipFilename(combined, true);
++      finish(result.name);
++    }
++
++    function onError(err) {
++      if (settled) return;
++      settled = true;
++      cleanup();
++      reject(err);
++    }
++
++    sourceStream.on('data', onData);
++    sourceStream.on('end', onEnd);
++    sourceStream.on('error', onError);
++  });
++}
++
++async function isExistingDirectory(dest) {
++  try {
++    const stat = await fs.promises.stat(dest);
++    return stat.isDirectory();
++  } catch (err) {
++    if (err.code === 'ENOENT') return false;
++    throw err;
++  }
++}
++
++const uncompressToFile = utils.makeFileProcessFn(GzipUncompressStream);
++
++async function uncompress(source, dest, opts) {
++  opts = opts || {};
++
++  if (utils.destType(dest) === 'path' && await isExistingDirectory(dest)) {
++    const sourceType = utils.sourceType(source);
++    let rawName = null;
++    let streamSource = source;
++
++    if (sourceType === 'buffer') {
++      rawName = parseGzipFilename(source, true).name;
++    } else if (sourceType === 'file') {
++      const readStream = fs.createReadStream(source, opts.fs);
++      const header = await readGzipHeaderFromStream(readStream);
++      rawName = header.name;
++      streamSource = header.stream;
++    } else if (sourceType === 'stream') {
++      const header = await readGzipHeaderFromStream(source);
++      rawName = header.name;
++      streamSource = header.stream;
++    }
++
++    let fileName = sanitizeGzipFilename(rawName);
++    if (!fileName && sourceType === 'file') {
++      const base = path.basename(source);
++      if (/\.gz$/i.test(base)) {
++        fileName = sanitizeGzipFilename(base.slice(0, -3));
++      }
++    }
++    if (!fileName) {
++      if (streamSource && streamSource !== source && typeof streamSource.destroy === 'function') {
++        streamSource.destroy();
++      }
++      throw new Error('Gzip archive does not contain an original filename in its metadata');
++    }
++
++    const resolvedDestDir = path.resolve(dest);
++    const destFilePath = path.join(resolvedDestDir, fileName);
++    const resolvedDestPath = path.resolve(destFilePath);
++    if (!utils.isPathWithinParent(resolvedDestPath, resolvedDestDir)) {
++      if (streamSource && streamSource !== source && typeof streamSource.destroy === 'function') {
++        streamSource.destroy();
++      }
++      throw new Error(`Unsafe gzip filename: "${rawName}"`);
++    }
++
++    const realDestDir = await fs.promises.realpath(resolvedDestDir).catch(() => resolvedDestDir);
++    if (!await utils.isRealPathSafe(resolvedDestPath, resolvedDestDir, realDestDir)) {
++      if (streamSource && streamSource !== source && typeof streamSource.destroy === 'function') {
++        streamSource.destroy();
++      }
++      throw new Error(`Unsafe gzip extraction path: "${destFilePath}"`);
++    }
++
++    await utils.unlinkSymlink(destFilePath);
++    const destStream = fs.createWriteStream(destFilePath, { flags: utils.NO_FOLLOW_WRITE_FLAGS });
++    const uncompressStream = new GzipUncompressStream({ ...opts, source: streamSource });
++    return utils.safePipe([ uncompressStream, destStream ]);
++  }
++
++  return uncompressToFile(source, dest, opts);
++}
++
+ exports.FileStream = GzipFileStream;
+ exports.UncompressStream = GzipUncompressStream;
+ exports.compressFile = utils.makeFileProcessFn(GzipFileStream);
+-exports.uncompress = utils.makeFileProcessFn(GzipUncompressStream);
+-exports.decompress = utils.makeFileProcessFn(GzipUncompressStream);
++exports.uncompress = uncompress;
++exports.decompress = uncompress;
+diff --git a/lib/utils.js b/lib/utils.js
+index 0a85cfc..ba8bc53 100644
+--- a/lib/utils.js
++++ b/lib/utils.js
+@@ -405,3 +405,7 @@ function stripFileName(strip, fileName, type) {
+ }
+ 
+ exports.stripFileName = stripFileName;
++exports.isPathWithinParent = isPathWithinParent;
++exports.isRealPathSafe = isRealPathSafe;
++exports.unlinkSymlink = unlinkSymlink;
++exports.NO_FOLLOW_WRITE_FLAGS = NO_FOLLOW_WRITE_FLAGS;
+diff --git a/test/gzip/index.test.js b/test/gzip/index.test.js
+index 492697a..021ff11 100644
+--- a/test/gzip/index.test.js
++++ b/test/gzip/index.test.js
+@@ -3,11 +3,35 @@
+ const fs = require('fs');
+ const os = require('os');
+ const path = require('path');
++const zlib = require('zlib');
++const { Readable } = require('stream');
+ const { randomUUID } = require('node:crypto');
+ const compressing = require('../..');
+ const assert = require('assert');
+ const isWindows = os.platform() === 'win32';
+ 
++function createGzipWithHeader(content, opts = {}) {
++  const compressed = zlib.gzipSync(content);
++  const headerParts = [];
++  let flg = 0;
++
++  if (opts.extra) {
++    flg |= 0x04;
++    const xlenBuf = Buffer.alloc(2);
++    xlenBuf.writeUInt16LE(opts.extra.length, 0);
++    headerParts.push(xlenBuf, opts.extra);
++  }
++
++  if (opts.filename !== undefined) {
++    flg |= 0x08;
++    headerParts.push(Buffer.from(opts.filename, 'latin1'), Buffer.from([ 0 ]));
++  }
++
++  const fixedHeader = Buffer.from(compressed.subarray(0, 10));
++  fixedHeader[3] = (fixedHeader[3] & ~0x0c) | flg;
++  return Buffer.concat([ fixedHeader, ...headerParts, compressed.subarray(10) ]);
++}
++
+ describe('test/gzip/index.test.js', () => {
+   describe('gzip.compressFile()', () => {
+     it('gzip.compressFile(file, stream)', async () => {
+@@ -117,5 +141,103 @@ describe('test/gzip/index.test.js', () => {
+         assert(fs.readFileSync(destFile, 'utf8') === fs.readFileSync(originalFile, 'utf8'));
+       }
+     });
++
++    it('gzip.uncompress(file, destDir) should use original FNAME metadata', async () => {
++      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const destDir = path.join(tmpDir, 'out');
++      await fs.promises.mkdir(destDir);
++      const gzFile = path.join(tmpDir, 'archive.gz');
++      const content = 'hello from gzip FNAME metadata\n';
++      await fs.promises.writeFile(gzFile, createGzipWithHeader(content, { filename: 'coolFilename.txt' }));
++
++      await compressing.gzip.uncompress(gzFile, destDir);
++      const extracted = path.join(destDir, 'coolFilename.txt');
++      assert(fs.existsSync(extracted));
++      assert.strictEqual(await fs.promises.readFile(extracted, 'utf8'), content);
++      await fs.promises.rm(tmpDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(buffer, destDir) should parse FNAME after FEXTRA', async () => {
++      const destDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const content = 'hello with FEXTRA and FNAME\n';
++      const gzBuffer = createGzipWithHeader(content, {
++        extra: Buffer.from('extra-meta'),
++        filename: 'nested-meta.log',
++      });
++
++      await compressing.gzip.uncompress(gzBuffer, destDir);
++      const extracted = path.join(destDir, 'nested-meta.log');
++      assert(fs.existsSync(extracted));
++      assert.strictEqual(await fs.promises.readFile(extracted, 'utf8'), content);
++      await fs.promises.rm(destDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(stream, destDir) should handle byte-by-byte header chunks', async () => {
++      const destDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const content = 'byte-by-byte stream';
++      const gzBuffer = createGzipWithHeader(content, { filename: 'chunked.txt' });
++      const byteChunks = [];
++      for (let i = 0; i < gzBuffer.length; i++) {
++        byteChunks.push(gzBuffer.subarray(i, i + 1));
++      }
++      const sourceStream = Readable.from(byteChunks);
++
++      await compressing.gzip.uncompress(sourceStream, destDir);
++      const extracted = path.join(destDir, 'chunked.txt');
++      assert(fs.existsSync(extracted));
++      assert.strictEqual(await fs.promises.readFile(extracted, 'utf8'), content);
++      await fs.promises.rm(destDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(file, destDir) should sanitize path traversal in FNAME', async () => {
++      const tmpDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const destDir = path.join(tmpDir, 'out');
++      await fs.promises.mkdir(destDir);
++      const gzFile = path.join(tmpDir, 'traversal.gz');
++      const content = 'safe extraction';
++      await fs.promises.writeFile(gzFile, createGzipWithHeader(content, { filename: '../../evil.txt' }));
++
++      await compressing.gzip.uncompress(gzFile, destDir);
++      assert(fs.existsSync(path.join(destDir, 'evil.txt')));
++      assert(!fs.existsSync(path.join(tmpDir, 'evil.txt')));
++      assert.strictEqual(await fs.promises.readFile(path.join(destDir, 'evil.txt'), 'utf8'), content);
++      await fs.promises.rm(tmpDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(file, destDir) should fall back to basename without .gz when FNAME is absent', async () => {
++      const destDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const sourceFile = path.join(__dirname, '..', 'fixtures', 'xx.log.gz');
++      const originalFile = path.join(__dirname, '..', 'fixtures', 'xx.log');
++
++      await compressing.gzip.uncompress(sourceFile, destDir);
++      const extracted = path.join(destDir, 'xx.log');
++      assert(fs.existsSync(extracted));
++      if (!isWindows) {
++        assert.strictEqual(fs.readFileSync(extracted, 'utf8'), fs.readFileSync(originalFile, 'utf8'));
++      }
++      await fs.promises.rm(destDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(buffer, destDir) should reject when FNAME metadata is missing', async () => {
++      const destDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const sourceBuffer = fs.readFileSync(path.join(__dirname, '..', 'fixtures', 'xx.log.gz'));
++
++      await assert.rejects(
++        () => compressing.gzip.uncompress(sourceBuffer, destDir),
++        /original filename/
++      );
++      await fs.promises.rm(destDir, { recursive: true, force: true });
++    });
++
++    it('gzip.uncompress(stream, destDir) should reject when FNAME metadata is missing', async () => {
++      const destDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'compressing-gzip-'));
++      const sourceStream = fs.createReadStream(path.join(__dirname, '..', 'fixtures', 'xx.log.gz'));
++
++      await assert.rejects(
++        () => compressing.gzip.uncompress(sourceStream, destDir),
++        /original filename/
++      );
++      await fs.promises.rm(destDir, { recursive: true, force: true });
++    });
+   });
+ });
